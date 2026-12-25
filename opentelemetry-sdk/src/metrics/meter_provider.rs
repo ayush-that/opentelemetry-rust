@@ -13,7 +13,7 @@ use std::{
     },
 };
 
-use crate::error::OTelSdkResult;
+use crate::error::{OTelSdkResult, ProviderBuildError};
 use crate::Resource;
 
 use super::{
@@ -440,8 +440,42 @@ impl MeterProviderBuilder {
         self
     }
 
-    /// Construct a new [MeterProvider] with this configuration.
+    /// Create a new provider from this configuration.
+    ///
+    /// If the configuration is invalid, this only logs an error and telemetry
+    /// may not be exported. Use [`try_build`](Self::try_build) to handle the
+    /// error instead.
     pub fn build(self) -> SdkMeterProvider {
+        if let Err(err) = self.validate() {
+            otel_error!(
+                name: "MeterProvider.InvalidConfiguration",
+                error = format!("{err}")
+            );
+        }
+        self.build_provider()
+    }
+
+    /// Create a new provider from this configuration, or return an error if the
+    /// configuration is known not to work.
+    ///
+    /// This detects a [`PeriodicReader`] whose exporter requires an async runtime,
+    /// such as an OTLP exporter using `reqwest::Client` or `HyperClient`.
+    /// [`build`](Self::build) accepts this configuration, but the reader
+    /// panics on its own thread when it first exports.
+    ///
+    /// [`PeriodicReader`]: crate::metrics::PeriodicReader
+    pub fn try_build(self) -> Result<SdkMeterProvider, ProviderBuildError> {
+        let validation = self.validate();
+        // On error, dropping the provider shuts down its readers.
+        let provider = self.build_provider();
+        validation.map(|()| provider)
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        self.readers.iter().try_for_each(|reader| reader.validate())
+    }
+
+    fn build_provider(self) -> SdkMeterProvider {
         otel_debug!(
             name: "MeterProvider.Building",
             builder = format!("{:?}", &self),
@@ -488,7 +522,7 @@ impl fmt::Debug for MeterProviderBuilder {
 }
 #[cfg(all(test, feature = "testing"))]
 mod tests {
-    use crate::error::OTelSdkError;
+    use crate::error::{OTelSdkError, OTelSdkResult};
     use crate::metrics::SdkMeterProvider;
     use crate::resource::{
         SERVICE_NAME, TELEMETRY_SDK_LANGUAGE, TELEMETRY_SDK_NAME, TELEMETRY_SDK_VERSION,
@@ -499,6 +533,8 @@ mod tests {
     use opentelemetry::{global, InstrumentationScope};
     use opentelemetry::{Key, KeyValue, Value};
     use std::env;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     #[test]
     fn test_meter_provider_resource() {
@@ -845,5 +881,80 @@ mod tests {
             Some(Value::from("value3"))
         );
         assert_eq!(resource.schema_url(), Some("http://example.com"));
+    }
+
+    /// An exporter that, like OTLP with an async HTTP client, needs an async runtime.
+    #[derive(Clone, Debug, Default)]
+    struct AsyncRuntimeExporter {
+        alive: Arc<()>,
+    }
+
+    impl crate::metrics::exporter::PushMetricExporter for AsyncRuntimeExporter {
+        async fn export(&self, _metrics: &crate::metrics::data::ResourceMetrics) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn force_flush(&self) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn shutdown_with_timeout(&self, _timeout: Duration) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn temporality(&self) -> crate::metrics::Temporality {
+            crate::metrics::Temporality::Cumulative
+        }
+
+        fn requires_async_runtime(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn try_build_rejects_thread_based_reader_with_async_runtime_exporter() {
+        let exporter = AsyncRuntimeExporter::default();
+        let builders = [
+            SdkMeterProvider::builder().with_periodic_exporter(exporter.clone()),
+            SdkMeterProvider::builder()
+                .with_reader(crate::metrics::PeriodicReader::builder(exporter.clone()).build()),
+        ];
+
+        for builder in builders {
+            let error = builder.try_build().expect_err("exporter needs a runtime");
+            assert!(error.to_string().contains("PeriodicReader"), "{error}");
+        }
+        // PeriodicReader acknowledges shutdown just before its thread exits.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while Arc::strong_count(&exporter.alive) > 1 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "worker threads should stop when the build fails"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_build_accepts_supported_readers() {
+        #[cfg(all(
+            feature = "experimental_metrics_periodicreader_with_async_runtime",
+            feature = "rt-tokio"
+        ))]
+        assert!(SdkMeterProvider::builder()
+            .with_reader(
+                crate::metrics::periodic_reader_with_async_runtime::PeriodicReader::builder(
+                    AsyncRuntimeExporter::default(),
+                    crate::runtime::Tokio,
+                )
+                .build()
+            )
+            .try_build()
+            .is_ok());
+
+        assert!(SdkMeterProvider::builder()
+            .with_periodic_exporter(crate::metrics::InMemoryMetricExporter::default())
+            .try_build()
+            .is_ok());
     }
 }

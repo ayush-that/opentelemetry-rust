@@ -159,4 +159,14 @@ pub trait LogExporter: Send + Sync + Debug {
     }
     /// Set the resource for the exporter.
     fn set_resource(&mut self, _resource: &Resource) {}
+
+    /// Returns `true` if [`export`](Self::export) only works when it is polled
+    /// from within an async runtime, such as Tokio.
+    ///
+    /// [`BatchLogProcessor`](crate::logs::BatchLogProcessor) exports from a
+    /// dedicated thread without an async runtime, so it cannot be used with such
+    /// an exporter. Defaults to `false`.
+    fn requires_async_runtime(&self) -> bool {
+        false
+    }
 }

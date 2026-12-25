@@ -26,7 +26,7 @@
 //!   +-----+---------------+   +-----------------------+   +-------------------+
 //! ```
 
-use crate::error::OTelSdkResult;
+use crate::error::{OTelSdkResult, ProviderBuildError};
 use crate::{logs::SdkLogRecord, Resource};
 
 use opentelemetry::logs::Severity;
@@ -87,6 +87,14 @@ pub trait LogProcessor: Send + Sync + Debug {
 
     /// Set the resource for the log processor.
     fn set_resource(&mut self, _resource: &Resource) {}
+
+    /// Checks that the processor can work with its configuration.
+    ///
+    /// Called when a provider is built. Processors that wrap another
+    /// processor should forward this call. Defaults to `Ok(())`.
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        Ok(())
+    }
 }
 
 #[cfg(all(test, feature = "testing", feature = "logs"))]

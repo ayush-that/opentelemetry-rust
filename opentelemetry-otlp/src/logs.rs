@@ -204,6 +204,15 @@ impl opentelemetry_sdk::logs::LogExporter for LogExporter {
             SupportedTransportClient::Http(client) => client.shutdown(),
         }
     }
+
+    fn requires_async_runtime(&self) -> bool {
+        match &self.client {
+            #[cfg(feature = "grpc-tonic")]
+            SupportedTransportClient::Tonic(_) => false,
+            #[cfg(any(feature = "http-proto", feature = "http-json"))]
+            SupportedTransportClient::Http(client) => client.requires_async_runtime(),
+        }
+    }
 }
 
 #[cfg(test)]

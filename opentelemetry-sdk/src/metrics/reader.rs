@@ -1,5 +1,5 @@
 //! Interfaces for reading and producing metrics
-use crate::error::OTelSdkResult;
+use crate::error::{OTelSdkResult, ProviderBuildError};
 use std::time::Duration;
 use std::{fmt, sync::Weak};
 
@@ -58,6 +58,14 @@ pub trait MetricReader: fmt::Debug + Send + Sync + 'static {
     ///
     /// If not configured, the Cumulative temporality SHOULD be used.
     fn temporality(&self, kind: InstrumentKind) -> Temporality;
+
+    /// Checks that the reader can work with its configuration.
+    ///
+    /// Called when a provider is built. Readers that wrap another
+    /// reader should forward this call. Defaults to `Ok(())`.
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        Ok(())
+    }
 }
 
 /// Produces metrics for a [MetricReader].

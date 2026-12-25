@@ -1,7 +1,7 @@
 use opentelemetry::logs::{AnyValue, LogRecord, Severity};
 use opentelemetry::InstrumentationScope;
 use opentelemetry_appender_tracing::layer;
-use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::error::{OTelSdkResult, ProviderBuildError};
 use opentelemetry_sdk::logs::{LogProcessor, SdkLogRecord, SdkLoggerProvider, SimpleLogProcessor};
 use opentelemetry_sdk::Resource;
 use tracing::{error, info};
@@ -102,6 +102,10 @@ impl<P: LogProcessor> LogProcessor for FilteringLogProcessor<P> {
     fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
         self.delegate.event_enabled(level, target, name)
     }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        self.delegate.validate()
+    }
 }
 
 /// A log processor that enriches log records with additional attributes before
@@ -157,5 +161,9 @@ impl<P: LogProcessor> LogProcessor for EnrichmentLogProcessor<P> {
 
     fn event_enabled(&self, level: Severity, target: &str, name: Option<&str>) -> bool {
         self.delegate.event_enabled(level, target, name)
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        self.delegate.validate()
     }
 }

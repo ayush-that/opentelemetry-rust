@@ -34,7 +34,7 @@
 //! [`is_recording`]: opentelemetry::trace::Span::is_recording()
 //! [`TracerProvider`]: opentelemetry::trace::TracerProvider
 
-use crate::error::{OTelSdkError, OTelSdkResult};
+use crate::error::{OTelSdkError, OTelSdkResult, ProviderBuildError};
 use crate::resource::Resource;
 use crate::trace::Span;
 use crate::trace::{SpanData, SpanExporter};
@@ -171,7 +171,7 @@ pub trait SpanProcessor: Send + Sync + std::fmt::Debug {
     /// ```rust
     /// use opentelemetry::{Context, Value};
     /// use opentelemetry_sdk::{
-    ///     error::OTelSdkResult,
+    ///     error::{OTelSdkResult, ProviderBuildError},
     ///     trace::{FinishedSpan, Span, SpanProcessor},
     ///     Resource,
     /// };
@@ -215,6 +215,10 @@ pub trait SpanProcessor: Send + Sync + std::fmt::Debug {
     ///     fn set_resource(&mut self, resource: &Resource) {
     ///         self.next.set_resource(resource);
     ///     }
+    ///
+    ///     fn validate(&self) -> Result<(), ProviderBuildError> {
+    ///         self.next.validate()
+    ///     }
     /// }
     /// ```
     ///
@@ -251,6 +255,14 @@ pub trait SpanProcessor: Send + Sync + std::fmt::Debug {
     }
     /// Set the resource for the span processor.
     fn set_resource(&mut self, _resource: &Resource) {}
+
+    /// Checks that the processor can work with its configuration.
+    ///
+    /// Called when a provider is built. Processors that wrap another
+    /// processor should forward this call. Defaults to `Ok(())`.
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        Ok(())
+    }
 }
 
 /// A [SpanProcessor] that passes finished spans to the configured
@@ -422,7 +434,9 @@ impl<T: SpanExporter> SpanProcessor for SimpleSpanProcessor<T> {
 /// its default HTTP client from enabled crate features and cannot tell which
 /// processor will drive it. If your dependency graph enables async HTTP client
 /// features, either pass an explicit blocking client for this processor or use
-/// the experimental async-runtime batch span processor.
+/// the experimental async-runtime batch span processor. Use
+/// [`TracerProviderBuilder::try_build`](crate::trace::TracerProviderBuilder::try_build)
+/// to get an error for this combination when the provider is built.
 ///
 /// # Example
 ///
@@ -509,7 +523,9 @@ enum BatchMessage {
 /// its default HTTP client from enabled crate features and cannot tell which
 /// processor will drive it. If your dependency graph enables async HTTP client
 /// features, either pass an explicit blocking client for this processor or use
-/// the experimental async-runtime batch span processor.
+/// the experimental async-runtime batch span processor. Use
+/// [`TracerProviderBuilder::try_build`](crate::trace::TracerProviderBuilder::try_build)
+/// to get an error for this combination when the provider is built.
 ///
 /// `BatchSpanProcessor` buffers spans in memory and exports them in batches. An
 /// export is triggered when `max_export_batch_size` is reached or every
@@ -532,6 +548,7 @@ pub struct BatchSpanProcessor {
     export_span_message_sent: Arc<AtomicBool>,
     current_batch_size: Arc<AtomicUsize>,
     max_export_batch_size: usize,
+    requires_async_runtime: bool, // Whether the exporter needs a runtime, which the worker thread lacks
     dropped_spans_count: AtomicUsize,
     max_queue_size: usize,
 
@@ -562,6 +579,7 @@ impl BatchSpanProcessor {
         let (message_sender, message_receiver) = sync_channel::<BatchMessage>(64); // Is this a reasonable bound?
         let max_queue_size = config.max_queue_size;
         let max_export_batch_size = config.max_export_batch_size;
+        let requires_async_runtime = exporter.requires_async_runtime();
         let current_batch_size = Arc::new(AtomicUsize::new(0));
         let current_batch_size_for_thread = current_batch_size.clone();
 
@@ -737,6 +755,7 @@ impl BatchSpanProcessor {
             export_span_message_sent: Arc::new(AtomicBool::new(false)),
             current_batch_size,
             max_export_batch_size,
+            requires_async_runtime,
             #[cfg(feature = "experimental_metrics_bound_instruments")]
             processed_queue_full,
             #[cfg(feature = "experimental_metrics_bound_instruments")]
@@ -1045,6 +1064,15 @@ impl SpanProcessor for BatchSpanProcessor {
         let _ = self
             .message_sender
             .try_send(BatchMessage::SetResource(resource));
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        if self.requires_async_runtime {
+            return Err(ProviderBuildError::async_runtime_required(
+                "BatchSpanProcessor",
+            ));
+        }
+        Ok(())
     }
 }
 

@@ -584,7 +584,8 @@
 //! HTTP client selection is based on enabled crate features and is not aware of
 //! the SDK processor or metric reader that will drive the exporter. If you enable
 //! async HTTP clients such as `reqwest-client` or `hyper-client`, do not use them
-//! with the default batch processors or periodic reader.
+//! with the default batch processors or periodic reader. Build the provider with
+//! `try_build()` instead of `build()` to get an error for this combination.
 //!
 //! ```no_run
 //! # #[cfg(all(feature = "trace", feature = "http-proto", feature = "reqwest-client"))]

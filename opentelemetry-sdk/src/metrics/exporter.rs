@@ -37,4 +37,14 @@ pub trait PushMetricExporter: Send + Sync + 'static {
 
     /// Access the [Temporality] of the MetricExporter.
     fn temporality(&self) -> Temporality;
+
+    /// Returns `true` if [`export`](Self::export) only works when it is polled
+    /// from within an async runtime, such as Tokio.
+    ///
+    /// [`PeriodicReader`](crate::metrics::PeriodicReader) exports from a
+    /// dedicated thread without an async runtime, so it cannot be used with such
+    /// an exporter. Defaults to `false`.
+    fn requires_async_runtime(&self) -> bool {
+        false
+    }
 }

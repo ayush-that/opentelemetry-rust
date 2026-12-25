@@ -11,7 +11,7 @@ use std::{
 use opentelemetry::{otel_debug, otel_error, otel_info, otel_warn, Context};
 
 use crate::{
-    error::{OTelSdkError, OTelSdkResult},
+    error::{OTelSdkError, OTelSdkResult, ProviderBuildError},
     metrics::{exporter::PushMetricExporter, reader::SdkProducer},
     Resource,
 };
@@ -102,7 +102,9 @@ where
 /// HTTP client from enabled crate features and cannot tell which reader will
 /// drive it. If your dependency graph enables async HTTP client features, either
 /// pass an explicit blocking client for this reader or use the experimental
-/// async-runtime periodic reader.
+/// async-runtime periodic reader. Use
+/// [`MeterProviderBuilder::try_build`](crate::metrics::MeterProviderBuilder::try_build)
+/// to get an error for this combination when the provider is built.
 ///
 /// [`PeriodicReader`] does **not** enforce a timeout for exports either. Instead,
 /// the configured exporter is responsible for enforcing timeouts. If an export operation
@@ -536,6 +538,13 @@ impl<E: PushMetricExporter> MetricReader for PeriodicReader<E> {
     /// [metric-reader]: https://github.com/open-telemetry/opentelemetry-specification/blob/0a78571045ca1dca48621c9648ec3c832c3c541c/specification/metrics/sdk.md#metricreader
     fn temporality(&self, kind: InstrumentKind) -> Temporality {
         kind.temporality_preference(self.inner.temporality(kind))
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        if self.inner.exporter.requires_async_runtime() {
+            return Err(ProviderBuildError::async_runtime_required("PeriodicReader"));
+        }
+        Ok(())
     }
 }
 

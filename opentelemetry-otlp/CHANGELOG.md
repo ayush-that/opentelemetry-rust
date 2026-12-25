@@ -2,6 +2,11 @@
 
 ## vNext
 
+- The OTLP/HTTP exporters now report async HTTP clients through
+  `requires_async_runtime`, so the providers' new `try_build` method returns an
+  error when such an exporter is used with `BatchSpanProcessor`,
+  `BatchLogProcessor` or `PeriodicReader`.
+
 - Document how to use and update a load-balanced Tonic channel for OTLP/gRPC.
 
 - Update `zstd` dependency version to 0.14.3, which addresses

@@ -144,6 +144,16 @@ pub trait HttpClient: Debug + Send + Sync {
     /// of a connection failure, timeout, redirect failure, or response body
     /// larger than 4 MiB in a built-in client.
     async fn send_bytes(&self, request: Request<Bytes>) -> Result<Response<Bytes>, HttpError>;
+
+    /// Returns `true` if [`send_bytes`](Self::send_bytes) only works when it is
+    /// polled from within an async runtime, such as Tokio.
+    ///
+    /// Exporters use this to report clients that cannot work with the SDK's
+    /// thread-based processors and readers when a provider is built. Clients
+    /// that depend on an async runtime should override this. Defaults to `false`.
+    fn requires_async_runtime(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(any(feature = "reqwest", feature = "hyper"))]
@@ -210,6 +220,11 @@ mod reqwest {
 
             *http_response.headers_mut() = headers;
             Ok(http_response)
+        }
+
+        fn requires_async_runtime(&self) -> bool {
+            // On wasm, reqwest uses the browser's fetch API instead of Tokio.
+            cfg!(not(target_arch = "wasm32"))
         }
     }
 
@@ -355,6 +370,10 @@ pub mod hyper {
                 Ok(http_response)
             })
             .await?
+        }
+
+        fn requires_async_runtime(&self) -> bool {
+            true
         }
     }
 }

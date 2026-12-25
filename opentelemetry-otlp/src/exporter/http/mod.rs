@@ -420,6 +420,15 @@ pub(crate) struct OtlpHttpClient {
 }
 
 impl OtlpHttpClient {
+    /// Whether the configured HTTP client only works within an async runtime.
+    pub(crate) fn requires_async_runtime(&self) -> bool {
+        self.client.lock().is_ok_and(|client| {
+            client
+                .as_ref()
+                .is_some_and(|client| client.requires_async_runtime())
+        })
+    }
+
     /// Shared HTTP export logic used by all exporters with retry support.
     ///
     /// Uses the configured retry policy with the exporter timeout as the deadline.
@@ -2169,6 +2178,206 @@ mod tests {
 
             assert!(result.is_ok());
             assert_eq!(mock.attempt_count(), 3);
+        }
+    }
+
+    #[cfg(all(
+        feature = "http-proto",
+        feature = "trace",
+        feature = "logs",
+        feature = "metrics",
+        any(
+            feature = "reqwest-client",
+            feature = "hyper-client",
+            feature = "reqwest-blocking-client"
+        )
+    ))]
+    mod provider_build {
+        use super::super::{HttpClient, HttpConfig, HttpExporterBuilder};
+        use crate::exporter::tests::run_env_test;
+        use crate::exporter::ExportConfig;
+        use crate::Protocol;
+        use opentelemetry_sdk::{
+            logs::SdkLoggerProvider, metrics::SdkMeterProvider, trace::SdkTracerProvider,
+        };
+        use std::sync::Arc;
+
+        fn exporter_builder(
+            client: Option<Arc<dyn HttpClient>>,
+            endpoint: &str,
+        ) -> HttpExporterBuilder {
+            HttpExporterBuilder {
+                exporter_config: ExportConfig {
+                    endpoint: Some(endpoint.to_string()),
+                    protocol: Some(Protocol::HttpBinary),
+                    ..Default::default()
+                },
+                http_config: HttpConfig {
+                    client,
+                    ..Default::default()
+                },
+            }
+        }
+
+        #[cfg(any(feature = "reqwest-client", feature = "hyper-client"))]
+        fn async_clients() -> Vec<Option<Arc<dyn HttpClient>>> {
+            vec![
+                // The default client is async when either feature is enabled.
+                None,
+                #[cfg(feature = "reqwest-client")]
+                Some(Arc::new(reqwest::Client::new())),
+                #[cfg(feature = "hyper-client")]
+                Some(Arc::new(
+                    opentelemetry_http::hyper::HyperClient::with_default_connector(
+                        std::time::Duration::from_secs(5),
+                        None,
+                    ),
+                )),
+            ]
+        }
+
+        #[cfg(any(feature = "reqwest-client", feature = "hyper-client"))]
+        #[test]
+        fn try_build_rejects_async_clients_with_thread_based_processors() {
+            use opentelemetry_sdk::error::ProviderBuildError;
+
+            fn assert_rejected<T>(result: Result<T, ProviderBuildError>, component: &str) {
+                let error = result.err().expect("async client should be rejected");
+                assert!(error.to_string().contains(component), "{error}");
+            }
+
+            run_env_test(vec![], || {
+                for client in async_clients() {
+                    let builder = || exporter_builder(client.clone(), "http://localhost:4318");
+                    assert_rejected(
+                        SdkTracerProvider::builder()
+                            .with_batch_exporter(builder().build_span_exporter().unwrap())
+                            .try_build(),
+                        "BatchSpanProcessor",
+                    );
+                    assert_rejected(
+                        SdkLoggerProvider::builder()
+                            .with_batch_exporter(builder().build_log_exporter().unwrap())
+                            .try_build(),
+                        "BatchLogProcessor",
+                    );
+                    assert_rejected(
+                        SdkMeterProvider::builder()
+                            .with_periodic_exporter(
+                                builder()
+                                    .build_metrics_exporter(Default::default())
+                                    .unwrap(),
+                            )
+                            .try_build(),
+                        "PeriodicReader",
+                    );
+                }
+            });
+        }
+
+        /// Accepts one connection per expected request and returns the request paths.
+        #[cfg(any(feature = "reqwest-client", feature = "reqwest-blocking-client"))]
+        fn collector(requests: usize) -> (String, std::thread::JoinHandle<Vec<String>>) {
+            use std::io::{BufRead, BufReader, Read, Write};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let endpoint = format!("http://{}", listener.local_addr().unwrap());
+            let handle = std::thread::spawn(move || {
+                let mut paths = Vec::new();
+                for _ in 0..requests {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut reader = BufReader::new(&stream);
+                    let mut request_line = String::new();
+                    reader.read_line(&mut request_line).unwrap();
+                    let mut content_length = 0;
+                    loop {
+                        let mut line = String::new();
+                        reader.read_line(&mut line).unwrap();
+                        let line = line.trim().to_ascii_lowercase();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(length) = line.strip_prefix("content-length:") {
+                            content_length = length.trim().parse().unwrap();
+                        }
+                    }
+                    reader.read_exact(&mut vec![0; content_length]).unwrap();
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    paths.push(request_line.split(' ').nth(1).unwrap().to_string());
+                }
+                paths
+            });
+            (endpoint, handle)
+        }
+
+        #[cfg(feature = "reqwest-blocking-client")]
+        #[test]
+        fn try_build_accepts_blocking_client_with_thread_based_processors() {
+            use opentelemetry::logs::{Logger, LoggerProvider};
+            use opentelemetry::metrics::MeterProvider;
+            use opentelemetry::trace::{Tracer, TracerProvider};
+
+            let (endpoint, collector) = collector(3);
+            run_env_test(vec![], || {
+                let client: Arc<dyn HttpClient> = Arc::new(reqwest::blocking::Client::new());
+                let builder =
+                    |path| exporter_builder(Some(client.clone()), &format!("{endpoint}/{path}"));
+
+                let tracer_provider = SdkTracerProvider::builder()
+                    .with_batch_exporter(builder("traces").build_span_exporter().unwrap())
+                    .try_build()
+                    .unwrap();
+                drop(tracer_provider.tracer("test").start("span"));
+                tracer_provider.force_flush().unwrap();
+
+                let logger_provider = SdkLoggerProvider::builder()
+                    .with_batch_exporter(builder("logs").build_log_exporter().unwrap())
+                    .try_build()
+                    .unwrap();
+                let logger = logger_provider.logger("test");
+                logger.emit(logger.create_log_record());
+                logger_provider.force_flush().unwrap();
+
+                let meter_provider = SdkMeterProvider::builder()
+                    .with_periodic_exporter(
+                        builder("metrics")
+                            .build_metrics_exporter(Default::default())
+                            .unwrap(),
+                    )
+                    .try_build()
+                    .unwrap();
+                let counter = meter_provider.meter("test").u64_counter("counter").build();
+                counter.add(1, &[]);
+                meter_provider.force_flush().unwrap();
+
+                assert_eq!(collector.join().unwrap(), ["/traces", "/logs", "/metrics"]);
+            });
+        }
+
+        #[cfg(feature = "reqwest-client")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn try_build_accepts_async_client_with_simple_processor() {
+            use opentelemetry::trace::{Tracer, TracerProvider};
+
+            let (endpoint, collector) = collector(1);
+            let mut exporter = None;
+            run_env_test(vec![], || {
+                let client: Arc<dyn HttpClient> = Arc::new(reqwest::Client::new());
+                exporter = exporter_builder(Some(client), &format!("{endpoint}/traces"))
+                    .build_span_exporter()
+                    .ok();
+            });
+
+            let provider = SdkTracerProvider::builder()
+                .with_simple_exporter(exporter.unwrap())
+                .try_build()
+                .unwrap();
+            drop(provider.tracer("test").start("span"));
+            assert_eq!(collector.join().unwrap(), ["/traces"]);
         }
     }
 }

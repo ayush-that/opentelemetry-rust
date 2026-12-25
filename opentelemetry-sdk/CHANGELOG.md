@@ -2,6 +2,16 @@
 
 ## vNext
 
+- Added `try_build` to `TracerProviderBuilder`, `LoggerProviderBuilder` and
+  `MeterProviderBuilder`. It returns the new `ProviderBuildError` when
+  `BatchSpanProcessor`, `BatchLogProcessor` or `PeriodicReader` is used with an
+  exporter that requires an async runtime, such as OTLP with `reqwest::Client`.
+  `build` still accepts this combination, which panics on the worker thread at
+  the first export, but now logs an error. Exporters report the requirement with
+  the new `requires_async_runtime` method, and custom processors and readers can
+  take part in the check by implementing the new `validate` method. Both methods
+  have defaults, so existing implementations are unaffected.
+
 - Fixed metric data points sometimes being exported with duplicate attribute
   keys, or with attributes in the caller's order instead of sorted order, when
   a measurement repeated a key or listed its attributes unsorted. Collection now

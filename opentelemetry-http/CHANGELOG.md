@@ -2,6 +2,11 @@
 
 ## vNext
 
+- Added `HttpClient::requires_async_runtime`, which reports whether a client only
+  works within an async runtime. It returns `true` for `reqwest::Client` and
+  `HyperClient`, and defaults to `false`. Custom clients that need an async
+  runtime should override it.
+
 ## 0.33.1
 
 Released 2026-Oct-08

@@ -1,8 +1,8 @@
 use super::{BatchLogProcessor, LogProcessor, SdkLogger, SimpleLogProcessor};
-use crate::error::{OTelSdkError, OTelSdkResult};
+use crate::error::{OTelSdkError, OTelSdkResult, ProviderBuildError};
 use crate::logs::LogExporter;
 use crate::Resource;
-use opentelemetry::{otel_debug, otel_info, InstrumentationScope};
+use opentelemetry::{otel_debug, otel_error, otel_info, InstrumentationScope};
 use std::time::Duration;
 use std::{
     borrow::Cow,
@@ -288,7 +288,43 @@ impl LoggerProviderBuilder {
     }
 
     /// Create a new provider from this configuration.
+    ///
+    /// If the configuration is invalid, this only logs an error and telemetry
+    /// may not be exported. Use [`try_build`](Self::try_build) to handle the
+    /// error instead.
     pub fn build(self) -> SdkLoggerProvider {
+        if let Err(err) = self.validate() {
+            otel_error!(
+                name: "LoggerProvider.InvalidConfiguration",
+                error = format!("{err}")
+            );
+        }
+        self.build_provider()
+    }
+
+    /// Create a new provider from this configuration, or return an error if the
+    /// configuration is known not to work.
+    ///
+    /// This detects a [`BatchLogProcessor`] whose exporter requires an async runtime,
+    /// such as an OTLP exporter using `reqwest::Client` or `HyperClient`.
+    /// [`build`](Self::build) accepts this configuration, but the processor
+    /// panics on its own thread when it first exports.
+    ///
+    /// [`BatchLogProcessor`]: crate::logs::BatchLogProcessor
+    pub fn try_build(self) -> Result<SdkLoggerProvider, ProviderBuildError> {
+        let validation = self.validate();
+        // On error, dropping the provider shuts down its processors.
+        let provider = self.build_provider();
+        validation.map(|()| provider)
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        self.processors
+            .iter()
+            .try_for_each(|processor| processor.validate())
+    }
+
+    fn build_provider(self) -> SdkLoggerProvider {
         let resource = self.resource.unwrap_or(Resource::builder().build());
         let mut processors = self.processors;
         for processor in &mut processors {
@@ -1017,5 +1053,70 @@ mod tests {
             *count += 1;
             Ok(())
         }
+    }
+
+    /// An exporter that, like OTLP with an async HTTP client, needs an async runtime.
+    #[derive(Clone, Debug, Default)]
+    struct AsyncRuntimeExporter {
+        alive: Arc<()>,
+    }
+
+    impl crate::logs::LogExporter for AsyncRuntimeExporter {
+        async fn export(&self, _batch: LogBatch<'_>) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn requires_async_runtime(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn try_build_rejects_thread_based_processor_with_async_runtime_exporter() {
+        let exporter = AsyncRuntimeExporter::default();
+        let builders = [
+            SdkLoggerProvider::builder().with_batch_exporter(exporter.clone()),
+            SdkLoggerProvider::builder().with_log_processor(
+                crate::logs::BatchLogProcessor::builder(exporter.clone()).build(),
+            ),
+        ];
+
+        for builder in builders {
+            let error = builder.try_build().expect_err("exporter needs a runtime");
+            assert!(error.to_string().contains("BatchLogProcessor"), "{error}");
+        }
+        assert_eq!(
+            Arc::strong_count(&exporter.alive),
+            1,
+            "worker threads should stop when the build fails"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_build_accepts_supported_processors() {
+        assert!(SdkLoggerProvider::builder()
+            .with_simple_exporter(AsyncRuntimeExporter::default())
+            .try_build()
+            .is_ok());
+
+        #[cfg(all(
+            feature = "experimental_logs_batch_log_processor_with_async_runtime",
+            feature = "rt-tokio"
+        ))]
+        assert!(SdkLoggerProvider::builder()
+            .with_log_processor(
+                crate::logs::log_processor_with_async_runtime::BatchLogProcessor::builder(
+                    AsyncRuntimeExporter::default(),
+                    crate::runtime::Tokio,
+                )
+                .build()
+            )
+            .try_build()
+            .is_ok());
+
+        assert!(SdkLoggerProvider::builder()
+            .with_batch_exporter(InMemoryLogExporter::default())
+            .try_build()
+            .is_ok());
     }
 }

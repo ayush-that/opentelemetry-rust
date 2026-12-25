@@ -1,5 +1,5 @@
 use super::IdGenerator;
-use crate::error::{OTelSdkError, OTelSdkResult};
+use crate::error::{OTelSdkError, OTelSdkResult, ProviderBuildError};
 /// # Trace Provider SDK
 ///
 /// The `TracerProvider` handles the creation and management of [`Tracer`] instances and coordinates
@@ -71,7 +71,7 @@ use crate::trace::{
 use crate::Resource;
 use crate::{trace::SpanExporter, trace::SpanProcessor};
 use opentelemetry::otel_debug;
-use opentelemetry::{otel_info, InstrumentationScope};
+use opentelemetry::{otel_error, otel_info, InstrumentationScope};
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -462,7 +462,43 @@ impl TracerProviderBuilder {
     }
 
     /// Create a new provider from this configuration.
+    ///
+    /// If the configuration is invalid, this only logs an error and telemetry
+    /// may not be exported. Use [`try_build`](Self::try_build) to handle the
+    /// error instead.
     pub fn build(self) -> SdkTracerProvider {
+        if let Err(err) = self.validate() {
+            otel_error!(
+                name: "TracerProvider.InvalidConfiguration",
+                error = format!("{err}")
+            );
+        }
+        self.build_provider()
+    }
+
+    /// Create a new provider from this configuration, or return an error if the
+    /// configuration is known not to work.
+    ///
+    /// This detects a [`BatchSpanProcessor`] whose exporter requires an async runtime,
+    /// such as an OTLP exporter using `reqwest::Client` or `HyperClient`.
+    /// [`build`](Self::build) accepts this configuration, but the processor
+    /// panics on its own thread when it first exports.
+    ///
+    /// [`BatchSpanProcessor`]: crate::trace::BatchSpanProcessor
+    pub fn try_build(self) -> Result<SdkTracerProvider, ProviderBuildError> {
+        let validation = self.validate();
+        // On error, dropping the provider shuts down its processors.
+        let provider = self.build_provider();
+        validation.map(|()| provider)
+    }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        self.processors
+            .iter()
+            .try_for_each(|processor| processor.validate())
+    }
+
+    fn build_provider(self) -> SdkTracerProvider {
         let mut config = self.config;
 
         // Now, we can update the config with the resource.
@@ -961,5 +997,70 @@ mod tests {
 
         // Verify that shutdown was only called once, even after drop
         assert_eq!(shutdown_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// An exporter that, like OTLP with an async HTTP client, needs an async runtime.
+    #[derive(Clone, Debug, Default)]
+    struct AsyncRuntimeExporter {
+        alive: Arc<()>,
+    }
+
+    impl crate::trace::SpanExporter for AsyncRuntimeExporter {
+        async fn export(&self, _batch: Vec<crate::trace::SpanData>) -> OTelSdkResult {
+            Ok(())
+        }
+
+        fn requires_async_runtime(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn try_build_rejects_thread_based_processor_with_async_runtime_exporter() {
+        let exporter = AsyncRuntimeExporter::default();
+        let builders = [
+            SdkTracerProvider::builder().with_batch_exporter(exporter.clone()),
+            SdkTracerProvider::builder().with_span_processor(
+                crate::trace::BatchSpanProcessor::builder(exporter.clone()).build(),
+            ),
+        ];
+
+        for builder in builders {
+            let error = builder.try_build().expect_err("exporter needs a runtime");
+            assert!(error.to_string().contains("BatchSpanProcessor"), "{error}");
+        }
+        assert_eq!(
+            Arc::strong_count(&exporter.alive),
+            1,
+            "worker threads should stop when the build fails"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn try_build_accepts_supported_processors() {
+        assert!(SdkTracerProvider::builder()
+            .with_simple_exporter(AsyncRuntimeExporter::default())
+            .try_build()
+            .is_ok());
+
+        #[cfg(all(
+            feature = "experimental_trace_batch_span_processor_with_async_runtime",
+            feature = "rt-tokio"
+        ))]
+        assert!(SdkTracerProvider::builder()
+            .with_span_processor(
+                crate::trace::span_processor_with_async_runtime::BatchSpanProcessor::builder(
+                    AsyncRuntimeExporter::default(),
+                    crate::runtime::Tokio,
+                )
+                .build()
+            )
+            .try_build()
+            .is_ok());
+
+        assert!(SdkTracerProvider::builder()
+            .with_batch_exporter(crate::trace::InMemorySpanExporter::default())
+            .try_build()
+            .is_ok());
     }
 }

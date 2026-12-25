@@ -15,7 +15,7 @@
 //!   +-----+---------------+   +-----------------------+   +-------------------+
 //! ```
 
-use crate::error::{OTelSdkError, OTelSdkResult};
+use crate::error::{OTelSdkError, OTelSdkResult, ProviderBuildError};
 use crate::logs::log_processor::LogProcessor;
 use crate::{
     logs::{LogBatch, LogExporter, SdkLogRecord},
@@ -104,7 +104,9 @@ type LogsData = Box<(SdkLogRecord, InstrumentationScope)>;
 /// its default HTTP client from enabled crate features and cannot tell which
 /// processor will drive it. If your dependency graph enables async HTTP client
 /// features, either pass an explicit blocking client for this processor or use
-/// the experimental async-runtime batch log processor.
+/// the experimental async-runtime batch log processor. Use
+/// [`LoggerProviderBuilder::try_build`](crate::logs::LoggerProviderBuilder::try_build)
+/// to get an error for this combination when the provider is built.
 ///
 /// `BatchLogProcessor` buffers logs in memory and exports them in batches. An
 /// export is triggered when `max_export_batch_size` is reached or every
@@ -153,6 +155,7 @@ pub struct BatchLogProcessor {
     export_log_message_sent: Arc<AtomicBool>,
     current_batch_size: Arc<AtomicUsize>,
     max_export_batch_size: usize,
+    requires_async_runtime: bool, // Whether the exporter needs a runtime, which the worker thread lacks
 
     // Track dropped logs - we'll log this at shutdown
     dropped_logs_count: AtomicUsize,
@@ -405,6 +408,15 @@ impl LogProcessor for BatchLogProcessor {
             .message_sender
             .try_send(BatchMessage::SetResource(resource));
     }
+
+    fn validate(&self) -> Result<(), ProviderBuildError> {
+        if self.requires_async_runtime {
+            return Err(ProviderBuildError::async_runtime_required(
+                "BatchLogProcessor",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl BatchLogProcessor {
@@ -416,6 +428,7 @@ impl BatchLogProcessor {
         let (message_sender, message_receiver) = mpsc::sync_channel::<BatchMessage>(64); // Is this a reasonable bound?
         let max_queue_size = config.max_queue_size;
         let max_export_batch_size = config.max_export_batch_size;
+        let requires_async_runtime = exporter.requires_async_runtime();
         let current_batch_size = Arc::new(AtomicUsize::new(0));
         let current_batch_size_for_thread = current_batch_size.clone();
 
@@ -672,6 +685,7 @@ impl BatchLogProcessor {
             export_log_message_sent: Arc::new(AtomicBool::new(false)),
             current_batch_size,
             max_export_batch_size,
+            requires_async_runtime,
             #[cfg(feature = "experimental_metrics_bound_instruments")]
             processed_queue_full,
             #[cfg(feature = "experimental_metrics_bound_instruments")]

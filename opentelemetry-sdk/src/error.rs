@@ -60,6 +60,40 @@ impl<T> From<std::sync::PoisonError<T>> for OTelSdkError {
 /// A specialized `Result` type for Shutdown operations.
 pub type OTelSdkResult = Result<(), OTelSdkError>;
 
+#[derive(Debug)]
+#[non_exhaustive]
+/// Errors that can occur while building a provider.
+pub enum ProviderBuildError {
+    /// Provider configuration is invalid and should be corrected by the user.
+    ///
+    /// The error message identifies the invalid setting and is intended for
+    /// diagnostics. It should not be used for programmatic decisions.
+    InvalidConfiguration(String),
+}
+
+#[cfg(any(feature = "trace", feature = "metrics", feature = "logs"))]
+impl ProviderBuildError {
+    /// `component` exports from its own thread, but its exporter needs an async
+    /// runtime.
+    pub(crate) fn async_runtime_required(component: &str) -> Self {
+        ProviderBuildError::InvalidConfiguration(format!(
+            "{component} exports from a dedicated thread without an async runtime, but its exporter requires one; use an exporter with a blocking client, such as `reqwest::blocking::Client`, or the async-runtime variant of {component}"
+        ))
+    }
+}
+
+impl fmt::Display for ProviderBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProviderBuildError::InvalidConfiguration(reason) => {
+                write!(f, "invalid provider configuration: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ProviderBuildError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
